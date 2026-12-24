@@ -1,0 +1,208 @@
+#!/usr/bin/python3
+"""Bluetoothキーボードをペアリングする。番号の入力が必要な機種にも、不要な機種にも使える。
+
+OmarchyのBluetoothパネルは番号を表示できず、番号入力が必須のキーボードをつなげない。
+https://github.com/omacom/omarchy/issues/8485 が直るまでの代わり。
+"""
+
+import secrets
+import select
+import sys
+import time
+from typing import Any
+
+from gi.repository import Gio, GLib
+
+BLUEZ = "org.bluez"
+ADAPTER = "org.bluez.Adapter1"
+DEVICE = "org.bluez.Device1"
+AGENT_MANAGER = "org.bluez.AgentManager1"
+AGENT_PATH = "/local/bt_keyboard_pair"
+AGENT_XML = """
+<node><interface name="org.bluez.Agent1">
+  <method name="Release"/>
+  <method name="Cancel"/>
+  <method name="DisplayPasskey"><arg type="o"/><arg type="u"/><arg type="q"/></method>
+  <method name="DisplayPinCode"><arg type="o"/><arg type="s"/></method>
+  <method name="RequestPinCode"><arg type="o"/><arg type="s" direction="out"/></method>
+  <method name="RequestConfirmation"><arg type="o"/><arg type="u"/></method>
+  <method name="RequestAuthorization"><arg type="o"/></method>
+  <method name="AuthorizeService"><arg type="o"/><arg type="s"/></method>
+</interface></node>"""
+HID_UUIDS = {"00001812-0000-1000-8000-00805f9b34fb", "00001124-0000-1000-8000-00805f9b34fb"}
+STABLE_SECONDS = 8
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+
+
+def call(path: str, interface: str, method: str, args: GLib.Variant | None = None) -> Any:
+    """BlueZのメソッドを呼び、結果を返す。"""
+    return bus.call_sync(BLUEZ, path, interface, method, args, None, 0, 10_000, None).unpack()
+
+
+def call_with_agent(path: str, method: str) -> None:
+    """Device1のメソッドを呼び、完了まで番号表示などの要求に応じながら待つ。"""
+    loop = GLib.MainLoop()
+    results: list[Gio.AsyncResult] = []
+
+    def finish(_bus: Gio.DBusConnection, result: Gio.AsyncResult) -> None:
+        results.append(result)
+        loop.quit()
+
+    bus.call(BLUEZ, path, DEVICE, method, None, None, 0, 60_000, None, finish)
+    loop.run()
+    bus.call_finish(results[0])
+
+
+def objects(interface: str) -> dict[str, dict[str, Any]]:
+    """指定したインターフェースを持つBlueZのオブジェクトを、パスと属性の対で返す。"""
+    managed = call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")[0]
+    return {path: ifaces[interface] for path, ifaces in managed.items() if interface in ifaces}
+
+
+def is_keyboard(device: dict[str, Any]) -> bool:
+    """キーボード、または種類を名乗らない入力機器ならTrueを返す。"""
+    if "Icon" in device:
+        return device["Icon"] == "input-keyboard"
+    return bool(HID_UUIDS & set(device["UUIDs"]))
+
+
+def confirm(question: str) -> bool:
+    """y/Nで尋ねる。"""
+    print(f"{question} [y/N] ", end="", flush=True)
+    return sys.stdin.readline().strip().lower() == "y"
+
+
+def choose(adapter: str) -> str:
+    """見つかったキーボードを一覧に出し、選ばれた機器のパスを返す。"""
+    rows: list[str | None] = []
+    show_all = False
+    while True:
+        devices = objects(DEVICE)
+        rows = [path if path in devices else None for path in rows]
+        for path, device in devices.items():
+            if path in rows or not (is_keyboard(device) or (show_all and "Name" in device)):
+                continue
+            rows.append(path)
+            note = "  登録済み（選ぶと登録し直し）" if device["Paired"] else ""
+            print(f"  [{len(rows)}] {device['Alias']}  {device['Address']}{note}")
+
+        if not select.select([sys.stdin], [], [], 0.5)[0]:
+            continue
+        line = sys.stdin.readline()
+        answer = line.strip().lower()
+        if not line or answer == "q":
+            sys.exit("中止しました。")
+        if answer == "a":
+            show_all = True
+            continue
+        path = rows[int(answer) - 1] if answer.isdecimal() and 0 < int(answer) <= len(rows) else None
+        if path is None:
+            print("その番号の機器はありません。")
+        elif not devices[path]["Paired"]:
+            return path
+        elif confirm(f"{devices[path]['Alias']} の登録を消して、やり直しますか？"):
+            call(adapter, ADAPTER, "RemoveDevice", GLib.Variant("(o)", (path,)))
+            print("登録を消しました。ペアリングモードにすると、もう一度一覧に出ます。")
+
+
+def register_agent(target: str) -> None:
+    """番号を表示できる機器としてBlueZに登録する。終了時にBlueZが自動で解除する。"""
+    shown = ""
+
+    def show_code(code: str) -> None:
+        """打つべき番号を一度だけ表示する。"""
+        nonlocal shown
+        if code != shown:
+            shown = code
+            print(f"\n  つなぎたいキーボードで  {code}  を打ち、Enterを押してください（約30秒以内）\n")
+
+    def handle(_bus: Any, _sender: str, _path: str, _iface: str, method: str,
+               params: GLib.Variant, invocation: Gio.DBusMethodInvocation) -> None:
+        """BlueZからの要求に応じる。選んだ機器以外からの要求は拒否する。"""
+        args = params.unpack()
+        reply = None
+        accepted = not args or args[0] == target
+        if accepted and method == "DisplayPasskey":
+            show_code(f"{args[1]:06d}")
+        elif accepted and method == "DisplayPinCode":
+            show_code(args[1])
+        elif accepted and method == "RequestPinCode":
+            pin = f"{secrets.randbelow(1_000_000):06d}"
+            show_code(pin)
+            reply = GLib.Variant("(s)", (pin,))
+        elif accepted and method == "RequestConfirmation":
+            accepted = confirm(f"確認番号は {args[1]:06d} です。キーボード側の表示と同じなら y を押してください。")
+        if accepted:
+            invocation.return_value(reply)
+        else:
+            invocation.return_dbus_error("org.bluez.Error.Rejected", "Rejected")
+
+    interface = Gio.DBusNodeInfo.new_for_xml(AGENT_XML).interfaces[0]
+    bus.register_object(AGENT_PATH, interface, handle, None, None)
+    call("/org/bluez", AGENT_MANAGER, "RegisterAgent", GLib.Variant("(os)", (AGENT_PATH, "KeyboardDisplay")))
+    call("/org/bluez", AGENT_MANAGER, "RequestDefaultAgent", GLib.Variant("(o)", (AGENT_PATH,)))
+
+
+def stays_connected(path: str) -> bool:
+    """接続がSTABLE_SECONDS秒続けばTrueを返す。30秒以内に続かなければFalse。"""
+    deadline = time.monotonic() + 30
+    since = None
+    while (now := time.monotonic()) < deadline:
+        while GLib.MainContext.default().iteration(False):
+            pass
+        since = (since or now) if objects(DEVICE).get(path, {}).get("Connected") else None
+        if since and now - since >= STABLE_SECONDS:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def pair(adapter: str, path: str) -> None:
+    """ペアリングし、接続が続くことまで確かめる。使えない登録は残さない。"""
+    try:
+        call_with_agent(path, "Pair")
+    except GLib.Error as error:
+        sys.exit(f"ペアリングに失敗しました: {error.message}\n"
+                 "キーボードをもう一度ペアリングモードにして、やり直してください。")
+    call(path, "org.freedesktop.DBus.Properties", "Set",
+         GLib.Variant("(ssv)", (DEVICE, "Trusted", GLib.Variant("b", True))))
+    try:
+        call_with_agent(path, "Connect")
+    except GLib.Error as error:
+        # ペアリング直後の機器情報の取得中はInProgressになる。つながったかは次の確認で判断する。
+        print(f"接続の応答: {error.message}")
+    print("接続が続くか確認しています...")
+    if not (stays_connected(path) and objects(DEVICE)[path]["Bonded"]):
+        call(adapter, ADAPTER, "RemoveDevice", GLib.Variant("(o)", (path,)))
+        sys.exit("ペアリング後の接続が続かなかったため、登録を消しました。")
+
+
+def main() -> None:
+    """探索、選択、ペアリングを順に行う。"""
+    adapters = objects(ADAPTER)
+    if not adapters:
+        sys.exit("Bluetoothアダプタが見つかりません。")
+    adapter, props = next(iter(adapters.items()))
+    if not props["Powered"]:
+        sys.exit("Bluetoothがオフです。オンにしてから実行してください。")
+
+    print("つなぎたいキーボードをペアリングモードにしてください。")
+    print("一覧に出たら番号とEnterで選びます（a: すべての機器を表示、q: 中止）。\n")
+    call(adapter, ADAPTER, "StartDiscovery")
+    path = choose(adapter)
+    call(adapter, ADAPTER, "StopDiscovery")
+
+    name = objects(DEVICE)[path]["Alias"]
+    print(f"{name} とペアリングしています...")
+    register_agent(path)
+    pair(adapter, path)
+    print(f"完了しました。{name} を使えます。")
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\n中止しました。")
